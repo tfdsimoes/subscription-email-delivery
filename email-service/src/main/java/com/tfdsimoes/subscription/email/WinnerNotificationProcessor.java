@@ -158,30 +158,75 @@ public class WinnerNotificationProcessor {
     }
 
     private boolean recordDeliveryFailure(MapRecord<String, String, String> record, RuntimeException failure) {
+        String retryKey = retryKey(record);
+        Long attempts;
         try {
-            String retryKey = retryKey(record);
-            Long attempts = redis.opsForValue().increment(retryKey);
-            if (attempts == null) {
-                throw new IllegalStateException("retry counter unavailable");
-            }
-            if (!Boolean.TRUE.equals(redis.expire(retryKey, properties.getRetryStateTtl()))) {
-                throw new IllegalStateException("retry counter expiration unavailable");
-            }
-            if (attempts >= properties.getMaxDeliveryAttempts()) {
-                if (!deadLetter(record, attempts, failure)) {
-                    scheduleRetry(record, properties.getRetryMaxBackoff());
-                    return false;
-                }
-                return acknowledgeAndClean(record);
-            }
-            scheduleRetry(record, retryDelay(attempts));
-            LOGGER.warn("Winner notification entry {} failed; delivery attempt {}/{} will be retried",
-                    record.getId(), attempts, properties.getMaxDeliveryAttempts());
+            attempts = redis.opsForValue().increment(retryKey);
         } catch (RuntimeException exception) {
-            LOGGER.warn("Unable to schedule retry for winner notification entry {}; it remains pending",
+            deferAfterRetryStateFailure(record, "could not increment retry counter", null);
+            return false;
+        }
+        if (attempts == null) {
+            deferAfterRetryStateFailure(record, "retry counter was unavailable", null);
+            return false;
+        }
+
+        Boolean counterExpired;
+        try {
+            counterExpired = redis.expire(retryKey, properties.getRetryStateTtl());
+        } catch (RuntimeException exception) {
+            deferAfterRetryStateFailure(record, "could not apply retry-counter TTL", attempts);
+            return false;
+        }
+        if (!Boolean.TRUE.equals(counterExpired)) {
+            deferAfterRetryStateFailure(record, "retry-counter TTL was not applied", attempts);
+            return false;
+        }
+
+        if (attempts >= properties.getMaxDeliveryAttempts()) {
+            if (!deadLetter(record, attempts, failure)) {
+                scheduleRetryAfterFailure(record);
+                return false;
+            }
+            return acknowledgeAndClean(record);
+        }
+
+        try {
+            scheduleRetry(record, retryDelay(attempts));
+        } catch (RuntimeException exception) {
+            LOGGER.warn("Unable to persist retry backoff for winner notification entry {}; it remains pending",
+                    record.getId());
+            scheduleRetryAfterFailure(record);
+            return false;
+        }
+        LOGGER.warn("Winner notification entry {} failed; delivery attempt {}/{} will be retried",
+                record.getId(), attempts, properties.getMaxDeliveryAttempts());
+        return false;
+    }
+
+    private void deferAfterRetryStateFailure(
+            MapRecord<String, String, String> record, String reason, Long attempts) {
+        LOGGER.warn("For winner notification entry {}, {}; applying a safe retry delay",
+                record.getId(), reason);
+        if (attempts != null) {
+            try {
+                redis.opsForValue().set(
+                        retryKey(record), Long.toString(attempts), properties.getRetryStateTtl());
+            } catch (RuntimeException exception) {
+                LOGGER.warn("Unable to restore retry-counter TTL for winner notification entry {}; it remains pending",
+                        record.getId());
+            }
+        }
+        scheduleRetryAfterFailure(record);
+    }
+
+    private void scheduleRetryAfterFailure(MapRecord<String, String, String> record) {
+        try {
+            scheduleRetry(record, properties.getRetryMaxBackoff());
+        } catch (RuntimeException exception) {
+            LOGGER.warn("Unable to persist fallback retry delay for winner notification entry {}; it remains pending",
                     record.getId());
         }
-        return false;
     }
 
     private boolean deadLetter(MapRecord<String, String, String> record, long attempts, RuntimeException failure) {

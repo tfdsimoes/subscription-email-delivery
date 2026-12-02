@@ -126,6 +126,50 @@ class WinnerNotificationProcessorTest {
     }
 
     @Test
+    void appliesFallbackBackoffWhenRetryCounterExpireReturnsFalse(CapturedOutput output) {
+        MapRecord<String, String, String> record = record(validPayload(), "1720000000007-0");
+        prepareDeliveryFailure(record);
+        when(redis.expire(
+                "subscription:email:retry:" + STREAM + ":" + record.getId().getValue(),
+                consumerProperties.getRetryStateTtl())).thenReturn(false);
+
+        org.assertj.core.api.Assertions.assertThat(processor.process(record)).isFalse();
+
+        verify(values).set(
+                "subscription:email:retry:" + STREAM + ":" + record.getId().getValue(),
+                "1",
+                consumerProperties.getRetryStateTtl());
+        verify(values).set(retryAfterKey(record), "1", consumerProperties.getRetryMaxBackoff());
+        verify(streamOperations, never()).acknowledge(STREAM, GROUP, record.getId());
+        verify(redis, never()).execute(any(DefaultRedisScript.class), anyList(), any(), any(), any(), any(), any());
+        org.assertj.core.api.Assertions.assertThat(output.getOut())
+                .contains("retry-counter TTL was not applied", "applying a safe retry delay")
+                .doesNotContain("private exception text");
+    }
+
+    @Test
+    void appliesFallbackBackoffWhenRetryCounterExpireThrows(CapturedOutput output) {
+        MapRecord<String, String, String> record = record(validPayload(), "1720000000008-0");
+        prepareDeliveryFailure(record);
+        when(redis.expire(
+                "subscription:email:retry:" + STREAM + ":" + record.getId().getValue(),
+                consumerProperties.getRetryStateTtl()))
+                .thenThrow(new IllegalStateException("private TTL failure"));
+
+        org.assertj.core.api.Assertions.assertThat(processor.process(record)).isFalse();
+
+        verify(values).set(
+                "subscription:email:retry:" + STREAM + ":" + record.getId().getValue(),
+                "1",
+                consumerProperties.getRetryStateTtl());
+        verify(values).set(retryAfterKey(record), "1", consumerProperties.getRetryMaxBackoff());
+        verify(streamOperations, never()).acknowledge(STREAM, GROUP, record.getId());
+        org.assertj.core.api.Assertions.assertThat(output.getOut())
+                .contains("could not apply retry-counter TTL", "applying a safe retry delay")
+                .doesNotContain("private TTL failure");
+    }
+
+    @Test
     void ackFailureAfterSuccessfulDeliveryDoesNotCountAsDeliveryFailure() {
         when(values.setIfAbsent(anyString(), anyString(), any(Duration.class))).thenReturn(true);
         when(values.get(anyString())).thenReturn(null, "completed");
@@ -185,6 +229,12 @@ class WinnerNotificationProcessorTest {
 
     private String retryAfterKey(MapRecord<String, String, String> record) {
         return "subscription:email:retry-after:" + STREAM + ":" + record.getId().getValue();
+    }
+
+    private void prepareDeliveryFailure(MapRecord<String, String, String> record) {
+        when(values.setIfAbsent(anyString(), anyString(), any(Duration.class))).thenReturn(true);
+        when(values.increment(anyString())).thenReturn(1L);
+        doThrow(new IllegalStateException("private exception text")).when(delivery).deliver(any());
     }
 
     private String validPayload() {
