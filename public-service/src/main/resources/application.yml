@@ -1,0 +1,10 @@
+spring:
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+
+subscription:
+  redis:
+    streams:
+      public-subscriptions: ${PUBLIC_SUBSCRIPTIONS_STREAM:public-subscriptions}
