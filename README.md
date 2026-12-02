@@ -48,7 +48,7 @@ Failed pending deliveries use exponential backoff from `EMAIL_CONSUMER_RETRY_INI
 
 Docker Engine (Docker Desktop on Windows/macOS) and the Docker Compose plugin are required. No local Java or Maven installation is needed for the container build. Each application image uses the root Maven Wrapper and builds its module together with reactor dependencies on Java 25. The runtime images run as a non-root user.
 
-Create the ignored local environment file and start the stack. `.env.example` uses `local-development-only-change-me`, which is safe only for local development; replace it with a private value in any shared environment.
+Compose requires `SERVICE_API_KEY` in `.env`. Create that ignored local environment file from `.env.example`, which sets `local-development-only-change-me`; this value is safe only for local development, so use a private value in shared environments and never commit `.env`.
 
 ```powershell
 Copy-Item .env.example .env
@@ -62,7 +62,7 @@ docker compose up --build -d
 docker compose ps
 ```
 
-Never commit `.env`. Compose publishes only `public-service` on `127.0.0.1:8080`. Loyalty, priority-sale, email, and Redis have no host-published ports and communicate on the private Compose network. `redis-data` is a named volume with Redis AOF enabled (`appendfsync everysec`).
+Compose publishes only `public-service` on `127.0.0.1:8080`. Loyalty, priority-sale, email, and Redis have no host-published ports and communicate on the private Compose network. `redis-data` is a named volume with Redis AOF enabled (`appendfsync everysec`).
 
 Compose waits for Redis's `redis-cli ping` healthcheck before starting the public and email services. `priority-sale-service` also waits for both Redis and the loyalty HTTP health endpoint; loyalty has no service dependency. Application healthchecks call each service's `/actuator/health` endpoint, which returns an unsuccessful status when its Redis health indicator is down. The email consumer has an internal health-only HTTP listener for this check; it has no public business API. Check readiness and submit an example subscription:
 
@@ -74,6 +74,16 @@ curl -i -X POST http://localhost:8080/subscriptions `
 ```
 
 The PowerShell continuation character is shown above; in a POSIX shell, replace each backtick with `\`. A successful subscription responds with `202 Accepted`. View service output with `docker compose logs -f`; logs remain on stdout and are not written to project files.
+
+Loyalty is not published on a host port, so run its API example from the priority-sale container on the private network. Compose maps `SERVICE_API_KEY` from `.env` to `LOYALTY_SERVICE_API_KEY` in that container. The following command works in PowerShell and POSIX shells and sends that configured key in the required header:
+
+```powershell
+docker compose exec priority-sale-service sh -c 'curl -i -H "X-Api-Key: $LOYALTY_SERVICE_API_KEY" "http://loyalty-service:8080/loyalty?emailAddress=reader%40example.com"'
+```
+
+```shell
+docker compose exec priority-sale-service sh -c 'curl -i -H "X-Api-Key: $LOYALTY_SERVICE_API_KEY" "http://loyalty-service:8080/loyalty?emailAddress=reader%40example.com"'
+```
 
 Stop the stack gracefully with `docker compose down`; the Redis volume and stream/DLQ data are retained. `docker compose down -v` also deletes that data. Docker Engine and the Compose plugin must be running.
 
