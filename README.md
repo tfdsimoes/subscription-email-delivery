@@ -75,7 +75,7 @@ curl -i -X POST http://localhost:8080/subscriptions `
 
 The PowerShell continuation character is shown above; in a POSIX shell, replace each backtick with `\`. A successful subscription responds with `202 Accepted`. View service output with `docker compose logs -f`; logs remain on stdout and are not written to project files.
 
-Stop the stack gracefully with `docker compose down`; the Redis volume and stream/DLQ data are retained. `docker compose down -v` also deletes that data. Docker Engine and the Compose plugin must be running. In this verification run, the Docker daemon was unavailable, so Compose configuration was validated but the stack was not started.
+Stop the stack gracefully with `docker compose down`; the Redis volume and stream/DLQ data are retained. `docker compose down -v` also deletes that data. Docker Engine and the Compose plugin must be running.
 
 ## Observability and API documentation
 
