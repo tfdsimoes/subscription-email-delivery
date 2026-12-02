@@ -23,6 +23,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.data.redis.RedisConnectionFailureException;
+import org.springframework.data.redis.connection.stream.RecordId;
 import org.springframework.data.redis.core.StreamOperations;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
@@ -52,6 +53,8 @@ class SubscriptionControllerTest {
     @BeforeEach
     void setUp() {
         when(redisTemplate.opsForStream()).thenReturn(streamOperations);
+        when(streamOperations.add(eq(RedisStreamNames.PUBLIC_SUBSCRIPTIONS), anyMap()))
+                .thenReturn(RecordId.of("1-0"));
     }
 
     @Test
@@ -113,5 +116,32 @@ class SubscriptionControllerTest {
                 .andExpect(status().isServiceUnavailable())
                 .andExpect(content().contentTypeCompatibleWith("application/problem+json"))
                 .andExpect(jsonPath("$.code").value("subscription_queue_unavailable"));
+    }
+
+    @Test
+    void reportsNullRedisRecordIdInsteadOfAcceptingRequest() throws Exception {
+        when(streamOperations.add(eq(RedisStreamNames.PUBLIC_SUBSCRIPTIONS), anyMap())).thenReturn(null);
+
+        mockMvc.perform(post("/subscriptions")
+                        .contentType("application/json")
+                        .content("""
+                                {"email":"reader@example.com"}
+                                """))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(content().contentTypeCompatibleWith("application/problem+json"))
+                .andExpect(jsonPath("$.code").value("subscription_queue_unavailable"));
+    }
+
+    @Test
+    void rejectsMalformedJsonAndUnsupportedContentType() throws Exception {
+        mockMvc.perform(post("/subscriptions")
+                        .contentType("application/json")
+                        .content("{"))
+                .andExpect(status().isBadRequest());
+
+        mockMvc.perform(post("/subscriptions")
+                        .contentType("text/plain")
+                        .content("{\"email\":\"reader@example.com\"}"))
+                .andExpect(status().isUnsupportedMediaType());
     }
 }

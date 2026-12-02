@@ -9,6 +9,7 @@ import java.time.Instant;
 import java.util.Map;
 import java.util.UUID;
 import org.springframework.dao.DataAccessException;
+import org.springframework.data.redis.connection.stream.RecordId;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -35,11 +36,16 @@ public class SubscriptionIntakeService {
         String subscriptionId = UUID.randomUUID().toString();
         var event = new PublicSubscriptionCreatedV1(UUID.randomUUID(), Instant.now(), subscriptionId, email);
         String payload = new String(eventSerializer.serialize(event), StandardCharsets.UTF_8);
+        RecordId recordId;
         try {
-            redisTemplate.opsForStream().add(
+            recordId = redisTemplate.opsForStream().add(
                     streamProperties.getPublicSubscriptions(),
                     Map.of(EVENT_PAYLOAD_FIELD, payload));
         } catch (DataAccessException exception) {
+            throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, "subscription_queue_unavailable",
+                    "Subscription unavailable", "The subscription could not be accepted because the queue is unavailable.");
+        }
+        if (recordId == null) {
             throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, "subscription_queue_unavailable",
                     "Subscription unavailable", "The subscription could not be accepted because the queue is unavailable.");
         }
