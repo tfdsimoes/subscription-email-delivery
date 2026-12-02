@@ -1,8 +1,10 @@
 package com.tfdsimoes.subscription.email;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -11,9 +13,11 @@ import static org.mockito.Mockito.when;
 import com.tfdsimoes.subscription.common.events.WinnerNotificationRequestedV1;
 import com.tfdsimoes.subscription.common.redis.RedisStreamEventSerializer;
 import com.tfdsimoes.subscription.common.redis.RedisStreamProperties;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -25,6 +29,7 @@ import org.springframework.data.redis.connection.stream.StreamRecords;
 import org.springframework.data.redis.core.StreamOperations;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
 import tools.jackson.databind.json.JsonMapper;
 
 @ExtendWith(OutputCaptureExtension.class)
@@ -37,8 +42,7 @@ class WinnerNotificationProcessorTest {
     private final StringRedisTemplate redis = mock(StringRedisTemplate.class);
     private final ValueOperations<String, String> values = mock(ValueOperations.class);
     @SuppressWarnings({"unchecked", "rawtypes"})
-    private final StreamOperations<String, Object, Object> streamOperations =
-            mock(StreamOperations.class);
+    private final StreamOperations<String, Object, Object> streamOperations = mock(StreamOperations.class);
     private final WinnerNotificationDelivery delivery = mock(WinnerNotificationDelivery.class);
     private final RedisStreamEventSerializer serializer =
             new RedisStreamEventSerializer(JsonMapper.builder().build());
@@ -47,69 +51,129 @@ class WinnerNotificationProcessorTest {
 
     @BeforeEach
     void setUp() {
-        RedisStreamProperties streams = new RedisStreamProperties();
-        consumerProperties = new EmailConsumerProperties();
         when(redis.opsForValue()).thenReturn(values);
         when(redis.opsForStream()).thenReturn(streamOperations);
+        when(redis.hasKey(anyString())).thenReturn(false);
+        when(redis.getExpire(anyString(), eq(TimeUnit.MILLISECONDS))).thenReturn(0L);
+        when(redis.expire(anyString(), any(Duration.class))).thenReturn(true);
         when(streamOperations.acknowledge(eq(STREAM), eq(GROUP), any(RecordId.class))).thenReturn(1L);
-        processor = new WinnerNotificationProcessor(redis, streams, consumerProperties, serializer, delivery);
+        consumerProperties = new EmailConsumerProperties();
+        processor = new WinnerNotificationProcessor(
+                redis, new RedisStreamProperties(), consumerProperties, serializer, delivery);
     }
 
     @Test
-    void deliversAndAcknowledgesValidEvent(CapturedOutput output) {
-        when(values.setIfAbsent(anyString(), anyString())).thenReturn(true);
+    void deliversAndAcknowledgesWithoutLoggingRecipientEmail(CapturedOutput output) {
+        when(values.setIfAbsent(anyString(), anyString(), any(Duration.class))).thenReturn(true);
         MapRecord<String, String, String> record = record(validPayload(), "1720000000000-0");
         processor = new WinnerNotificationProcessor(
                 redis, new RedisStreamProperties(), consumerProperties, serializer, new WinnerNotificationDelivery());
 
-        processor.process(record);
+        org.assertj.core.api.Assertions.assertThat(processor.process(record)).isTrue();
 
+        verify(values).set(anyString(), eq("completed"), eq(consumerProperties.getProcessedEventTtl()));
         verify(streamOperations).acknowledge(STREAM, GROUP, record.getId());
         org.assertj.core.api.Assertions.assertThat(output.getOut())
-                .contains(EVENT_ID.toString(), "winner-42", "winner@example.test");
+                .contains(EVENT_ID.toString(), "winner-42")
+                .doesNotContain("winner@example.test");
     }
 
     @Test
-    void acknowledgesDuplicateWithoutDeliveringAgain() {
-        when(values.setIfAbsent(anyString(), anyString())).thenReturn(false);
+    void acknowledgesCompletedDuplicateWithoutDeliveringAgain() {
+        when(values.get(anyString())).thenReturn("completed");
         MapRecord<String, String, String> record = record(validPayload(), "1720000000001-0");
 
-        processor.process(record);
+        org.assertj.core.api.Assertions.assertThat(processor.process(record)).isTrue();
 
         verify(delivery, never()).deliver(any());
         verify(streamOperations).acknowledge(STREAM, GROUP, record.getId());
     }
 
     @Test
-    void malformedPayloadIsRetriedThenDeadLetteredAndAcknowledged() {
+    void malformedPayloadIsDeadLetteredWithoutLoggingPayloadOrExceptionText() {
         consumerProperties.setMaxDeliveryAttempts(1);
         when(values.increment(anyString())).thenReturn(1L);
-        MapRecord<String, String, String> record = record("{not-json", "1720000000002-0");
+        when(redis.execute(any(DefaultRedisScript.class), anyList(), any(), any(), any(), any(), any()))
+                .thenReturn("1720000000002-0");
+        MapRecord<String, String, String> record = record("{private-fragment", "1720000000002-0");
 
-        processor.process(record);
+        org.assertj.core.api.Assertions.assertThat(processor.process(record)).isTrue();
 
         verify(delivery, never()).deliver(any());
-        verify(streamOperations).add(any());
-        verify(streamOperations).acknowledge(STREAM, GROUP, record.getId());
+        verify(redis).execute(any(DefaultRedisScript.class), anyList(), any(), any(), any(), any(), any());
     }
 
     @Test
-    void leavesFailedDeliveryPendingUntilRetryLimitThenDeadLetters() {
-        consumerProperties.setMaxDeliveryAttempts(2);
-        when(values.setIfAbsent(anyString(), anyString())).thenReturn(true, true);
-        when(values.increment(anyString())).thenReturn(1L, 2L);
-        org.mockito.Mockito.doThrow(new IllegalStateException("temporary delivery failure"))
-                .when(delivery).deliver(any());
+    void backsOffBetweenPendingDeliveryAttempts(CapturedOutput output) {
+        consumerProperties.setMaxDeliveryAttempts(3);
+        when(values.setIfAbsent(anyString(), anyString(), any(Duration.class))).thenReturn(true);
+        when(values.increment(anyString())).thenReturn(1L);
+        when(redis.getExpire(anyString(), eq(TimeUnit.MILLISECONDS))).thenReturn(0L, 500L);
+        doThrow(new IllegalStateException("private exception text")).when(delivery).deliver(any());
         MapRecord<String, String, String> record = record(validPayload(), "1720000000003-0");
 
-        processor.process(record);
+        org.assertj.core.api.Assertions.assertThat(processor.process(record)).isFalse();
+        org.assertj.core.api.Assertions.assertThat(processor.process(record)).isFalse();
+
+        verify(values).set(retryAfterKey(record), "1", Duration.ofSeconds(1));
+        verify(redis).expire(
+                "subscription:email:retry:" + STREAM + ":" + record.getId().getValue(),
+                consumerProperties.getRetryStateTtl());
+        verify(values).increment(anyString());
         verify(streamOperations, never()).acknowledge(STREAM, GROUP, record.getId());
-        verify(streamOperations, never()).add(any());
+        org.assertj.core.api.Assertions.assertThat(output.getOut())
+                .doesNotContain("private exception text", "{not-json");
+    }
 
-        processor.process(record);
+    @Test
+    void ackFailureAfterSuccessfulDeliveryDoesNotCountAsDeliveryFailure() {
+        when(values.setIfAbsent(anyString(), anyString(), any(Duration.class))).thenReturn(true);
+        when(values.get(anyString())).thenReturn(null, "completed");
+        when(streamOperations.acknowledge(eq(STREAM), eq(GROUP), any(RecordId.class))).thenReturn(null, 1L);
+        MapRecord<String, String, String> record = record(validPayload(), "1720000000004-0");
 
-        verify(streamOperations).add(any());
-        verify(streamOperations).acknowledge(STREAM, GROUP, record.getId());
+        org.assertj.core.api.Assertions.assertThat(processor.process(record)).isFalse();
+        org.assertj.core.api.Assertions.assertThat(processor.process(record)).isTrue();
+
+        verify(delivery).deliver(any(WinnerNotificationRequestedV1.class));
+        verify(values, never()).increment(anyString());
+        verify(streamOperations, org.mockito.Mockito.times(2))
+                .acknowledge(STREAM, GROUP, record.getId());
+    }
+
+    @Test
+    void failedProcessingMarkerCleanupCannotCauseUndeliveredEventToBeAcked() {
+        when(values.get(anyString())).thenReturn(null, "processing");
+        when(values.setIfAbsent(anyString(), anyString(), any(Duration.class))).thenReturn(true);
+        when(values.increment(anyString())).thenReturn(1L);
+        when(redis.delete(anyString())).thenThrow(new IllegalStateException("private exception text"));
+        doThrow(new IllegalStateException("private exception text")).when(delivery).deliver(any());
+        MapRecord<String, String, String> record = record(validPayload(), "1720000000005-0");
+
+        org.assertj.core.api.Assertions.assertThat(processor.process(record)).isFalse();
+        org.assertj.core.api.Assertions.assertThat(processor.process(record)).isFalse();
+
+        verify(streamOperations, never()).acknowledge(STREAM, GROUP, record.getId());
+        verify(values).increment(anyString());
+    }
+
+    @Test
+    void deadLetterIsNotEmittedTwiceWhenAcknowledgmentMustBeRetried() {
+        consumerProperties.setMaxDeliveryAttempts(1);
+        when(values.increment(anyString())).thenReturn(1L);
+        when(redis.execute(any(DefaultRedisScript.class), anyList(), any(), any(), any(), any(), any()))
+                .thenReturn("1720000000006-0");
+        when(redis.hasKey(anyString())).thenReturn(false, true);
+        when(streamOperations.acknowledge(eq(STREAM), eq(GROUP), any(RecordId.class))).thenReturn(null, 1L);
+        MapRecord<String, String, String> record = record("{invalid", "1720000000006-0");
+
+        org.assertj.core.api.Assertions.assertThat(processor.process(record)).isFalse();
+        org.assertj.core.api.Assertions.assertThat(processor.process(record)).isTrue();
+
+        verify(redis).execute(any(DefaultRedisScript.class), anyList(), any(), any(), any(), any(), any());
+        verify(streamOperations, org.mockito.Mockito.times(2))
+                .acknowledge(STREAM, GROUP, record.getId());
+        verify(values, org.mockito.Mockito.times(1)).increment(anyString());
     }
 
     private MapRecord<String, String, String> record(String payload, String id) {
@@ -117,6 +181,10 @@ class WinnerNotificationProcessorTest {
                 .in(STREAM)
                 .withId(RecordId.of(id))
                 .ofMap(Map.of("payload", payload));
+    }
+
+    private String retryAfterKey(MapRecord<String, String, String> record) {
+        return "subscription:email:retry-after:" + STREAM + ":" + record.getId().getValue();
     }
 
     private String validPayload() {

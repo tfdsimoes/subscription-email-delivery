@@ -12,7 +12,7 @@ public class WinnerNotificationDelivery {
     private static final Logger LOGGER = LoggerFactory.getLogger(WinnerNotificationDelivery.class);
 
     public void deliver(WinnerNotificationRequestedV1 event) {
-        LOGGER.info("Winner notification delivered: eventId={}, winnerId={}, recipientEmail={}",
-                event.eventId(), event.winnerId(), event.recipientEmail());
+        LOGGER.info("Winner notification delivered: eventId={}, winnerId={}",
+                event.eventId(), event.winnerId());
     }
 }

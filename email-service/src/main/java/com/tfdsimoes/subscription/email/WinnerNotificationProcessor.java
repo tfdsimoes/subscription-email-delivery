@@ -4,13 +4,14 @@ import com.tfdsimoes.subscription.common.events.WinnerNotificationRequestedV1;
 import com.tfdsimoes.subscription.common.redis.RedisStreamEventSerializer;
 import com.tfdsimoes.subscription.common.redis.RedisStreamProperties;
 import java.nio.charset.StandardCharsets;
-import java.util.Map;
+import java.time.Duration;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.data.redis.connection.stream.MapRecord;
-import org.springframework.data.redis.connection.stream.RecordId;
-import org.springframework.data.redis.connection.stream.StreamRecords;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Component;
 
 /** Processes one stream entry; an entry is acknowledged only after delivery or dead-lettering. */
@@ -19,8 +20,30 @@ public class WinnerNotificationProcessor {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(WinnerNotificationProcessor.class);
     private static final String PAYLOAD_FIELD = "payload";
+    private static final String PROCESSING = "processing";
+    private static final String COMPLETED = "completed";
     private static final String PROCESSED_KEY_PREFIX = "subscription:email:processed:";
     private static final String RETRY_KEY_PREFIX = "subscription:email:retry:";
+    private static final String RETRY_AFTER_KEY_PREFIX = "subscription:email:retry-after:";
+    private static final String DEAD_LETTER_MARKER_PREFIX = "subscription:email:dead-lettered:";
+    private static final String DEAD_LETTER_INDEX_PREFIX = "subscription:email:dead-letter-index:";
+
+    private static final DefaultRedisScript<String> DEAD_LETTER_SCRIPT = new DefaultRedisScript<>("""
+            local existing = redis.call('HGET', KEYS[2], ARGV[1])
+            if existing then
+                redis.call('SET', KEYS[3], existing, 'PX', ARGV[5])
+                return existing
+            end
+            local id = redis.call('XADD', KEYS[1], '*',
+                'sourceMessageId', ARGV[1],
+                'deliveryAttempts', ARGV[2],
+                'failureType', ARGV[3],
+                'payload', ARGV[4])
+            redis.call('HSET', KEYS[2], ARGV[1], id)
+            redis.call('PEXPIRE', KEYS[2], ARGV[5])
+            redis.call('SET', KEYS[3], id, 'PX', ARGV[5])
+            return id
+            """, String.class);
 
     private final StringRedisTemplate redis;
     private final RedisStreamProperties streams;
@@ -39,93 +62,198 @@ public class WinnerNotificationProcessor {
         this.properties = properties;
         this.serializer = serializer;
         this.delivery = delivery;
+        properties.validate();
     }
 
-    public void process(MapRecord<String, String, String> record) {
+    /**
+     * @return true when the entry was acknowledged, false while it remains pending for retry
+     */
+    public boolean process(MapRecord<String, String, String> record) {
+        Boolean alreadyDeadLettered = isAlreadyDeadLettered(record);
+        if (alreadyDeadLettered == null) {
+            return false;
+        }
+        if (alreadyDeadLettered) {
+            return acknowledgeAndClean(record);
+        }
+        if (isWaitingForRetry(record)) {
+            return false;
+        }
+
+        WinnerNotificationRequestedV1 event;
         try {
-            processEvent(record);
-            acknowledge(record);
-            try {
-                clearRetryCount(record);
-            } catch (RuntimeException exception) {
-                LOGGER.warn("Acknowledged winner notification entry {}, but could not clear its retry count",
-                        record.getId(), exception);
+            String payload = record.getValue().get(PAYLOAD_FIELD);
+            if (payload == null || payload.isBlank()) {
+                throw new IllegalArgumentException("missing payload field");
             }
-        } catch (Exception exception) {
-            recordFailure(record, exception);
+            event = serializer.deserialize(payload.getBytes(StandardCharsets.UTF_8),
+                    WinnerNotificationRequestedV1.class);
+        } catch (RuntimeException exception) {
+            return recordDeliveryFailure(record, exception);
         }
-    }
 
-    private void processEvent(MapRecord<String, String, String> record) {
-        String payload = record.getValue().get(PAYLOAD_FIELD);
-        if (payload == null || payload.isBlank()) {
-            throw new IllegalArgumentException("Stream entry is missing its payload field");
-        }
-        WinnerNotificationRequestedV1 event = serializer.deserialize(
-                payload.getBytes(StandardCharsets.UTF_8), WinnerNotificationRequestedV1.class);
-
-        String processedKey = PROCESSED_KEY_PREFIX + event.eventId();
-        Boolean firstDelivery = redis.opsForValue().setIfAbsent(processedKey, record.getId().getValue());
-        if (firstDelivery == null) {
-            throw new IllegalStateException("Unable to record notification idempotency key");
-        }
-        if (!firstDelivery) {
-            return;
+        String processedKey = processedKey(event);
+        String state;
+        try {
+            state = redis.opsForValue().get(processedKey);
+            if (COMPLETED.equals(state)) {
+                return acknowledgeAndClean(record);
+            }
+            if (PROCESSING.equals(state)) {
+                return false;
+            }
+            Boolean acquired = redis.opsForValue().setIfAbsent(
+                    processedKey, PROCESSING, properties.getProcessingLease());
+            if (!Boolean.TRUE.equals(acquired)) {
+                state = redis.opsForValue().get(processedKey);
+                if (COMPLETED.equals(state)) {
+                    return acknowledgeAndClean(record);
+                }
+                return false;
+            }
+        } catch (RuntimeException exception) {
+            LOGGER.warn("Unable to reserve notification event {}; leaving stream entry pending", event.eventId());
+            return false;
         }
 
         try {
             delivery.deliver(event);
         } catch (RuntimeException exception) {
-            redis.delete(processedKey);
-            throw exception;
+            try {
+                redis.delete(processedKey);
+            } catch (RuntimeException ignored) {
+                // The processing lease expires if cleanup cannot reach Redis.
+            }
+            return recordDeliveryFailure(record, exception);
+        }
+
+        try {
+            redis.opsForValue().set(processedKey, COMPLETED, properties.getProcessedEventTtl());
+        } catch (RuntimeException exception) {
+            LOGGER.warn("Notification event {} was delivered but its completion marker was not confirmed",
+                    event.eventId());
+            return false;
+        }
+        return acknowledgeAndClean(record);
+    }
+
+    private Boolean isAlreadyDeadLettered(MapRecord<String, String, String> record) {
+        try {
+            return Boolean.TRUE.equals(redis.hasKey(deadLetterMarkerKey(record)));
+        } catch (RuntimeException exception) {
+            LOGGER.warn("Unable to check dead-letter status for stream entry {}; leaving it pending",
+                    record.getId());
+            return null;
         }
     }
 
-    private void recordFailure(MapRecord<String, String, String> record, Exception exception) {
+    private boolean isWaitingForRetry(MapRecord<String, String, String> record) {
+        try {
+            Long remaining = redis.getExpire(retryAfterKey(record), TimeUnit.MILLISECONDS);
+            return remaining != null && remaining > 0;
+        } catch (RuntimeException exception) {
+            LOGGER.warn("Unable to check retry delay for stream entry {}; leaving it pending", record.getId());
+            return true;
+        }
+    }
+
+    private boolean recordDeliveryFailure(MapRecord<String, String, String> record, RuntimeException failure) {
         try {
             String retryKey = retryKey(record);
             Long attempts = redis.opsForValue().increment(retryKey);
             if (attempts == null) {
-                throw new IllegalStateException("Unable to increment notification retry count");
+                throw new IllegalStateException("retry counter unavailable");
+            }
+            if (!Boolean.TRUE.equals(redis.expire(retryKey, properties.getRetryStateTtl()))) {
+                throw new IllegalStateException("retry counter expiration unavailable");
             }
             if (attempts >= properties.getMaxDeliveryAttempts()) {
-                deadLetter(record, attempts, exception);
-                acknowledge(record);
-                clearRetryCount(record);
-                LOGGER.error("Dead-lettered winner notification stream entry {}", record.getId(), exception);
-            } else {
-                LOGGER.warn("Winner notification stream entry {} failed (attempt {}/{}); it remains pending",
-                        record.getId(), attempts, properties.getMaxDeliveryAttempts(), exception);
+                if (!deadLetter(record, attempts, failure)) {
+                    scheduleRetry(record, properties.getRetryMaxBackoff());
+                    return false;
+                }
+                return acknowledgeAndClean(record);
             }
-        } catch (Exception retryException) {
-            LOGGER.error("Unable to record or dead-letter winner notification stream entry {}; it remains pending",
-                    record.getId(), retryException);
+            scheduleRetry(record, retryDelay(attempts));
+            LOGGER.warn("Winner notification entry {} failed; delivery attempt {}/{} will be retried",
+                    record.getId(), attempts, properties.getMaxDeliveryAttempts());
+        } catch (RuntimeException exception) {
+            LOGGER.warn("Unable to schedule retry for winner notification entry {}; it remains pending",
+                    record.getId());
+        }
+        return false;
+    }
+
+    private boolean deadLetter(MapRecord<String, String, String> record, long attempts, RuntimeException failure) {
+        String stream = streams.getWinnerNotifications();
+        String indexKey = DEAD_LETTER_INDEX_PREFIX + stream + ":" + properties.getGroup();
+        try {
+            String id = redis.execute(
+                    DEAD_LETTER_SCRIPT,
+                    List.of(stream + "-dead-letter", indexKey, deadLetterMarkerKey(record)),
+                    record.getId().getValue(),
+                    Long.toString(attempts),
+                    failure.getClass().getSimpleName(),
+                    record.getValue().getOrDefault(PAYLOAD_FIELD, ""),
+                    Long.toString(properties.getDeadLetterIndexTtl().toMillis()));
+            if (id == null) {
+                throw new IllegalStateException("dead-letter operation was not confirmed");
+            }
+            LOGGER.warn("Dead-lettered winner notification entry {} after {} attempts", record.getId(), attempts);
+            return true;
+        } catch (RuntimeException exception) {
+            LOGGER.warn("Unable to dead-letter winner notification entry {}; it remains pending", record.getId());
+            return false;
         }
     }
 
-    private void deadLetter(MapRecord<String, String, String> record, long attempts, Exception exception) {
-        String deadLetterStream = streams.getWinnerNotifications() + "-dead-letter";
-        Map<String, String> deadLetter = Map.of(
-                "sourceMessageId", record.getId().getValue(),
-                "deliveryAttempts", Long.toString(attempts),
-                "error", exception.getClass().getSimpleName() + ": " + String.valueOf(exception.getMessage()),
-                "payload", record.getValue().getOrDefault(PAYLOAD_FIELD, ""));
-        redis.opsForStream().add(StreamRecords.newRecord().in(deadLetterStream).ofMap(deadLetter));
-    }
-
-    private void acknowledge(MapRecord<String, String, String> record) {
-        Long acknowledged = redis.opsForStream().acknowledge(
-                streams.getWinnerNotifications(), properties.getGroup(), record.getId());
-        if (acknowledged == null || acknowledged == 0) {
-            throw new IllegalStateException("Redis did not acknowledge stream entry " + record.getId());
+    private boolean acknowledgeAndClean(MapRecord<String, String, String> record) {
+        try {
+            Long acknowledged = redis.opsForStream().acknowledge(
+                    streams.getWinnerNotifications(), properties.getGroup(), record.getId());
+            if (acknowledged == null) {
+                throw new IllegalStateException("acknowledgment was not confirmed");
+            }
+        } catch (RuntimeException exception) {
+            LOGGER.warn("Unable to acknowledge winner notification entry {}; it remains pending", record.getId());
+            return false;
         }
+        try {
+            redis.delete(retryKey(record));
+            redis.delete(retryAfterKey(record));
+        } catch (RuntimeException exception) {
+            LOGGER.warn("Acknowledged winner notification entry {}, but could not clear retry state", record.getId());
+        }
+        return true;
     }
 
-    private void clearRetryCount(MapRecord<String, String, String> record) {
-        redis.delete(retryKey(record));
+    private void scheduleRetry(MapRecord<String, String, String> record, Duration delay) {
+        redis.opsForValue().set(retryAfterKey(record), "1", delay);
+    }
+
+    private Duration retryDelay(long attempts) {
+        long delay = properties.getRetryInitialBackoff().toMillis();
+        long maximum = properties.getRetryMaxBackoff().toMillis();
+        for (long attempt = 1; attempt < attempts && delay < maximum; attempt++) {
+            delay = delay > maximum / 2 ? maximum : delay * 2;
+        }
+        return Duration.ofMillis(Math.min(delay, maximum));
+    }
+
+    private String processedKey(WinnerNotificationRequestedV1 event) {
+        return PROCESSED_KEY_PREFIX + event.eventId();
     }
 
     private String retryKey(MapRecord<String, String, String> record) {
         return RETRY_KEY_PREFIX + streams.getWinnerNotifications() + ":" + record.getId().getValue();
+    }
+
+    private String retryAfterKey(MapRecord<String, String, String> record) {
+        return RETRY_AFTER_KEY_PREFIX + streams.getWinnerNotifications() + ":" + record.getId().getValue();
+    }
+
+    private String deadLetterMarkerKey(MapRecord<String, String, String> record) {
+        return DEAD_LETTER_MARKER_PREFIX + streams.getWinnerNotifications() + ":" + properties.getGroup()
+                + ":" + record.getId().getValue();
     }
 }

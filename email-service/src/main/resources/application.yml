@@ -13,3 +13,9 @@ email:
     member: ${EMAIL_CONSUMER_MEMBER:email-service}
     max-delivery-attempts: ${EMAIL_CONSUMER_MAX_DELIVERY_ATTEMPTS:5}
     pending-idle: ${EMAIL_CONSUMER_PENDING_IDLE:PT1M}
+    retry-initial-backoff: ${EMAIL_CONSUMER_RETRY_INITIAL_BACKOFF:PT1S}
+    retry-max-backoff: ${EMAIL_CONSUMER_RETRY_MAX_BACKOFF:PT1M}
+    processed-event-ttl: ${EMAIL_CONSUMER_PROCESSED_EVENT_TTL:P30D}
+    processing-lease: ${EMAIL_CONSUMER_PROCESSING_LEASE:PT1M}
+    retry-state-ttl: ${EMAIL_CONSUMER_RETRY_STATE_TTL:P30D}
+    dead-letter-index-ttl: ${EMAIL_CONSUMER_DEAD_LETTER_INDEX_TTL:P365D}

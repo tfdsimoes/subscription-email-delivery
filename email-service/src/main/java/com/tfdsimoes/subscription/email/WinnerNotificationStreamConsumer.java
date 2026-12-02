@@ -25,7 +25,7 @@ public class WinnerNotificationStreamConsumer implements SmartLifecycle {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(WinnerNotificationStreamConsumer.class);
     private static final int BATCH_SIZE = 10;
-    private static final Duration RETRY_PAUSE = Duration.ofMillis(500);
+    private static final Duration ERROR_PAUSE = Duration.ofMillis(500);
 
     private final StringRedisTemplate redis;
     private final RedisStreamProperties streams;
@@ -70,26 +70,27 @@ public class WinnerNotificationStreamConsumer implements SmartLifecycle {
                     if (records.isEmpty()) {
                         records = claimAbandoned(stream);
                     }
-                    if (records.isEmpty()) {
+                    if (!records.isEmpty()) {
+                        boolean acknowledged = false;
+                        for (MapRecord<String, String, String> record : records) {
+                            acknowledged |= processor.process(record);
+                        }
+                        if (acknowledged) {
+                            continue;
+                        }
+                    }
+                    if (running.get()) {
                         records = streamOperations().read(
                                 consumer,
                                 StreamReadOptions.empty().count(BATCH_SIZE).block(Duration.ofSeconds(1)),
                                 StreamOffset.create(stream, ReadOffset.lastConsumed()));
-                    }
-                    if (records != null && !records.isEmpty()) {
-                        records.forEach(processor::process);
-                        if (running.get()) {
-                            Thread.sleep(RETRY_PAUSE);
+                        if (records != null) {
+                            records.forEach(processor::process);
                         }
                     }
-                } catch (InterruptedException exception) {
-                    if (running.get()) {
-                        Thread.currentThread().interrupt();
-                    }
-                    break;
                 } catch (RuntimeException exception) {
                     if (running.get()) {
-                        LOGGER.warn("Redis error in winner notification consumer; retrying", exception);
+                        LOGGER.warn("Redis error in winner notification consumer; retrying");
                         pauseAfterError();
                     }
                 }
@@ -99,7 +100,7 @@ public class WinnerNotificationStreamConsumer implements SmartLifecycle {
         }
     }
 
-    private void ensureGroup(String stream) {
+    void ensureGroup(String stream) {
         try {
             streamOperations().createGroup(stream, ReadOffset.from("0-0"), properties.getGroup());
         } catch (RuntimeException exception) {
@@ -109,7 +110,7 @@ public class WinnerNotificationStreamConsumer implements SmartLifecycle {
         }
     }
 
-    private List<MapRecord<String, String, String>> readPending(String stream, Consumer consumer) {
+    List<MapRecord<String, String, String>> readPending(String stream, Consumer consumer) {
         List<MapRecord<String, String, String>> records = streamOperations().read(
                 consumer,
                 StreamReadOptions.empty().count(BATCH_SIZE),
@@ -117,7 +118,7 @@ public class WinnerNotificationStreamConsumer implements SmartLifecycle {
         return records == null ? List.of() : records;
     }
 
-    private List<MapRecord<String, String, String>> claimAbandoned(String stream) {
+    List<MapRecord<String, String, String>> claimAbandoned(String stream) {
         List<PendingMessage> pending = streamOperations().pending(
                         stream, properties.getGroup(), Range.unbounded(), BATCH_SIZE, properties.getPendingIdle())
                 .toList();
@@ -132,7 +133,7 @@ public class WinnerNotificationStreamConsumer implements SmartLifecycle {
 
     private void pauseAfterError() {
         try {
-            Thread.sleep(RETRY_PAUSE);
+            Thread.sleep(ERROR_PAUSE);
         } catch (InterruptedException exception) {
             Thread.currentThread().interrupt();
             running.set(false);
