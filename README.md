@@ -75,11 +75,14 @@ curl -i -X POST http://localhost:8080/subscriptions `
 
 The PowerShell continuation character is shown above; in a POSIX shell, replace each backtick with `\`. A successful subscription responds with `202 Accepted`. View service output with `docker compose logs -f`; logs remain on stdout and are not written to project files.
 
-Loyalty is not published on a host port, so run its API example from the priority-sale container on the private network. Compose maps `SERVICE_API_KEY` from `.env` to `LOYALTY_SERVICE_API_KEY` in that container. The following command works in PowerShell and POSIX shells and sends that configured key in the required header:
+Loyalty is not published on a host port, so run its API example from the priority-sale container on the private network. Compose maps `SERVICE_API_KEY` from `.env` to `LOYALTY_SERVICE_API_KEY` in that container. In PowerShell, load the local key into the current process and pass it to `docker compose exec` and the request header:
 
 ```powershell
-docker compose exec priority-sale-service sh -c 'curl -i -H "X-Api-Key: $LOYALTY_SERVICE_API_KEY" "http://loyalty-service:8080/loyalty?emailAddress=reader%40example.com"'
+$env:SERVICE_API_KEY = (Get-Content .env | ConvertFrom-StringData).SERVICE_API_KEY
+docker compose exec -e "LOYALTY_SERVICE_API_KEY=$env:SERVICE_API_KEY" priority-sale-service curl -i -H "X-Api-Key: $env:SERVICE_API_KEY" "http://loyalty-service:8080/loyalty?emailAddress=reader%40example.com"
 ```
+
+In a POSIX shell, run the request inside the priority-sale container so it uses the key Compose mapped from `.env`:
 
 ```shell
 docker compose exec priority-sale-service sh -c 'curl -i -H "X-Api-Key: $LOYALTY_SERVICE_API_KEY" "http://loyalty-service:8080/loyalty?emailAddress=reader%40example.com"'
