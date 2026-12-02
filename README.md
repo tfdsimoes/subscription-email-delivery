@@ -10,7 +10,7 @@ The reactor contains five modules: `public-service` accepts subscriptions, `loya
 
 The priority-sale service reads each event, fetches a loyalty profile, and ranks entries by points descending, registration date ascending, then subscription ID ascending. It atomically selects at most one winner per Redis-server minute and publishes a versioned notification to `winner-notifications`. The email consumer logs a delivery confirmation; it does not send email.
 
-`GET /loyalty?emailAddress=reader%40example.com` returns a simulated profile such as `{"email":"reader@example.com","points":1200,"registrationDate":"2026-01-15T12:00:00Z"}`. Points (0–5,000) and registration date (within the previous five years) are generated per request, not read from stored loyalty data. The service requires `LOYALTY_SERVICE_API_KEY` at startup, and this endpoint requires its value in `X-Api-Key`.
+`GET /loyalty?emailAddress=reader%40example.com` returns a simulated profile such as `{"email":"reader@example.com","points":1200,"registrationDate":"2026-01-15T12:00:00Z"}`. Points (0–5,000) and registration date (within the previous five years) are generated per request, not read from stored loyalty data. `loyalty-service` requires `LOYALTY_SERVICE_API_KEY` at startup; it configures the shared `security.api-key` filter, and callers send its value in `X-Api-Key`.
 
 ## Build
 
