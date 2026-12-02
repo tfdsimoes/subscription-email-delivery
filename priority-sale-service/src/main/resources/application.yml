@@ -1,0 +1,28 @@
+server:
+  port: ${PORT:8080}
+
+spring:
+  application:
+    name: priority-sale-service
+  data:
+    redis:
+      url: ${REDIS_URL:redis://localhost:6379}
+
+loyalty:
+  base-url: ${LOYALTY_SERVICE_BASE_URL:http://localhost:8081}
+  api-key: ${LOYALTY_SERVICE_API_KEY}
+
+priority-sale:
+  consumer-group: ${PRIORITY_SALE_CONSUMER_GROUP:priority-sale}
+  redis-key-prefix: ${PRIORITY_SALE_REDIS_KEY_PREFIX:priority-sale:}
+  pending-idle-time: ${PRIORITY_SALE_PENDING_IDLE_TIME:PT5S}
+  poll-delay-ms: ${PRIORITY_SALE_POLL_DELAY_MS:1000}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      show-details: never
