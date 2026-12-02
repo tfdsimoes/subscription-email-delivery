@@ -1,0 +1,15 @@
+spring:
+  main:
+    web-application-type: none
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:}
+
+email:
+  consumer:
+    group: ${EMAIL_CONSUMER_GROUP:email-consumers}
+    member: ${EMAIL_CONSUMER_MEMBER:email-service}
+    max-delivery-attempts: ${EMAIL_CONSUMER_MAX_DELIVERY_ATTEMPTS:5}
+    pending-idle: ${EMAIL_CONSUMER_PENDING_IDLE:PT1M}
