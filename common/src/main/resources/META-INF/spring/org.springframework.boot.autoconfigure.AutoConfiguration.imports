@@ -1,1 +1,3 @@
 com.tfdsimoes.subscription.common.security.ApiKeyAutoConfiguration
+com.tfdsimoes.subscription.common.redis.RedisStreamAutoConfiguration
+com.tfdsimoes.subscription.common.web.ApiProblemDetailsAutoConfiguration
