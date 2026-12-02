@@ -2,6 +2,16 @@
 
 Small project of subscription email.
 
+## Architecture and request flow
+
+The reactor contains five modules: `public-service` accepts subscriptions, `loyalty-service` provides loyalty profiles, `priority-sale-service` selects winners, `email-service` consumes winner notifications, and `common` shares event, Redis, API-key, and error-handling support. Redis Streams connect the services; Redis also stores the queue and consumer state.
+
+`POST /subscriptions` accepts a JSON body such as `{"email":"reader@example.com"}`. It returns `202 Accepted` with `{"subscriptionId":"..."}` after enqueueing a distinct subscription event on `public-subscriptions`. Missing or invalid email addresses return `400` Problem Details; an unavailable queue returns `503`. Requests are not deduplicated.
+
+The priority-sale service reads each event, fetches a loyalty profile, and ranks entries by points descending, registration date ascending, then subscription ID ascending. It atomically selects at most one winner per Redis-server minute and publishes a versioned notification to `winner-notifications`. The email consumer logs a delivery confirmation; it does not send email.
+
+`GET /loyalty?emailAddress=reader%40example.com` returns a generated profile such as `{"email":"reader@example.com","points":1200,"registrationDate":"2026-01-15T12:00:00Z"}`. Points and registration date vary per request. This service-to-service endpoint requires `X-Api-Key` using the configured `LOYALTY_SERVICE_API_KEY`.
+
 ## Build
 
 Use Java 25 with the Maven Wrapper at the repository root:
@@ -38,7 +48,13 @@ Failed pending deliveries use exponential backoff from `EMAIL_CONSUMER_RETRY_INI
 
 Docker Engine (Docker Desktop on Windows/macOS) and the Docker Compose plugin are required. No local Java or Maven installation is needed for the container build. Each application image uses the root Maven Wrapper and builds its module together with reactor dependencies on Java 25. The runtime images run as a non-root user.
 
-Create the ignored local environment file and start the stack:
+Create the ignored local environment file and start the stack. `.env.example` uses `local-development-only-change-me`, which is safe only for local development; replace it with a private value in any shared environment.
+
+```powershell
+Copy-Item .env.example .env
+docker compose up --build -d
+docker compose ps
+```
 
 ```shell
 cp .env.example .env
@@ -46,7 +62,7 @@ docker compose up --build -d
 docker compose ps
 ```
 
-In PowerShell, use `Copy-Item .env.example .env` for the first command. `.env.example` contains only a local-development API key; replace it with a private value for any shared environment and never commit `.env`. Compose publishes only `public-service` on `127.0.0.1:8080`. Loyalty, priority-sale, email, and Redis have no host-published ports and communicate on the private Compose network. `redis-data` is a named volume with Redis AOF enabled (`appendfsync everysec`).
+Never commit `.env`. Compose publishes only `public-service` on `127.0.0.1:8080`. Loyalty, priority-sale, email, and Redis have no host-published ports and communicate on the private Compose network. `redis-data` is a named volume with Redis AOF enabled (`appendfsync everysec`).
 
 Compose waits for Redis's `redis-cli ping` healthcheck before starting the public and email services. `priority-sale-service` also waits for both Redis and the loyalty HTTP health endpoint; loyalty has no service dependency. Application healthchecks call each service's real `/actuator/health` endpoint, which returns an unsuccessful status when its Redis health indicator is down. The email consumer has an internal health-only HTTP listener for this check; it has no public business API. Check readiness and submit an example subscription:
 
@@ -59,4 +75,12 @@ curl -i -X POST http://localhost:8080/subscriptions `
 
 The PowerShell continuation character is shown above; in a POSIX shell, replace each backtick with `\`. A successful subscription responds with `202 Accepted`. View service output with `docker compose logs -f`; logs remain on stdout and are not written to project files.
 
-The priority-sale service atomically claims each Redis-server minute, so at most one winner is selected per minute across replicas sharing this Redis instance. Stop the stack gracefully with `docker compose down`; the Redis volume and stream/DLQ data are retained. `docker compose down -v` also deletes that data.
+Stop the stack gracefully with `docker compose down`; the Redis volume and stream/DLQ data are retained. `docker compose down -v` also deletes that data. Docker Engine and the Compose plugin must be running. Compose configuration was validated here, but container startup and execution were not verified because the Docker daemon was unavailable.
+
+## Observability and API documentation
+
+Check public-service readiness at `http://localhost:8080/actuator/health`. Internal services expose health endpoints for Compose checks. The public API's Swagger UI is at `http://localhost:8080/swagger-ui.html`, with its OpenAPI document at `http://localhost:8080/v3/api-docs`. The email confirmation is a log entry, not an outbound email.
+
+## Development workflow
+
+Create each `feat/<name>` or `fix/<name>` branch from `develop`, implement one focused change, open a pull request targeting `develop`, and address review feedback with corrections and another review as needed. Run the relevant checks before merging. Promote only verified work from `develop` to `main`.
