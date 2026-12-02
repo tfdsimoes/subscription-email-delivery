@@ -1,0 +1,38 @@
+server:
+  port: ${PORT:8080}
+
+spring:
+  application:
+    name: priority-sale-service
+  task:
+    scheduling:
+      pool:
+        size: ${PRIORITY_SALE_SCHEDULER_POOL_SIZE:2}
+      thread-name-prefix: priority-sale-scheduler-
+  data:
+    redis:
+      url: ${REDIS_URL:redis://localhost:6379}
+
+loyalty:
+  base-url: ${LOYALTY_SERVICE_BASE_URL:http://localhost:8081}
+  api-key: ${LOYALTY_SERVICE_API_KEY}
+  connect-timeout: ${LOYALTY_CONNECT_TIMEOUT:PT2S}
+  read-timeout: ${LOYALTY_READ_TIMEOUT:PT5S}
+
+priority-sale:
+  consumer-group: ${PRIORITY_SALE_CONSUMER_GROUP:priority-sale}
+  redis-key-prefix: ${PRIORITY_SALE_REDIS_KEY_PREFIX:priority-sale:}
+  pending-idle-time: ${PRIORITY_SALE_PENDING_IDLE_TIME:PT5S}
+  poll-delay-ms: ${PRIORITY_SALE_POLL_DELAY_MS:1000}
+  max-processing-attempts: ${PRIORITY_SALE_MAX_PROCESSING_ATTEMPTS:5}
+  pending-page-size: ${PRIORITY_SALE_PENDING_PAGE_SIZE:50}
+  max-pending-pages-per-poll: ${PRIORITY_SALE_MAX_PENDING_PAGES_PER_POLL:5}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      show-details: never
