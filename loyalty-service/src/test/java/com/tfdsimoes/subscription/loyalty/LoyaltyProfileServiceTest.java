@@ -17,11 +17,20 @@ class LoyaltyProfileServiceTest {
 
     @Test
     void createsProfileWithSameEmailAndBoundedGeneratedValues() {
-        LoyaltyProfileResponse profile = service.createProfile("reader@example.com");
+        LoyaltyProfileResponse profile = service.getProfile("reader@example.com");
 
-        assertThat(profile.emailAddress()).isEqualTo("reader@example.com");
+        assertThat(profile.email()).isEqualTo("reader@example.com");
         assertThat(profile.points()).isBetween(0, LoyaltyProfileService.MAX_POINTS);
         assertThat(profile.registrationDate())
-                .isBetween(NOW.minus(LoyaltyProfileService.MAX_REGISTRATION_AGE), NOW);
+                .isBetween(LoyaltyProfileService.registrationWindowStart(NOW), NOW);
+    }
+
+    @Test
+    void registrationWindowUsesFiveCalendarYearsInUtc() {
+        Instant registrationWindowStart = LoyaltyProfileService.registrationWindowStart(NOW);
+
+        assertThat(registrationWindowStart).isEqualTo(Instant.parse("2021-12-02T19:21:44Z"));
+        assertThat(Duration.between(registrationWindowStart, NOW))
+                .isGreaterThan(Duration.ofDays(365 * LoyaltyProfileService.REGISTRATION_AGE_YEARS));
     }
 }

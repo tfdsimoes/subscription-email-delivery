@@ -3,6 +3,7 @@ package com.tfdsimoes.subscription.loyalty;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.concurrent.ThreadLocalRandom;
 import org.springframework.stereotype.Service;
 
@@ -10,7 +11,7 @@ import org.springframework.stereotype.Service;
 public class LoyaltyProfileService {
 
     static final int MAX_POINTS = 5_000;
-    static final Duration MAX_REGISTRATION_AGE = Duration.ofDays(365 * 5L);
+    static final int REGISTRATION_AGE_YEARS = 5;
 
     private final Clock clock;
 
@@ -18,11 +19,17 @@ public class LoyaltyProfileService {
         this.clock = clock;
     }
 
-    public LoyaltyProfileResponse createProfile(String emailAddress) {
+    public LoyaltyProfileResponse getProfile(String emailAddress) {
         Instant now = clock.instant();
-        long ageSeconds = ThreadLocalRandom.current().nextLong(MAX_REGISTRATION_AGE.toSeconds() + 1);
+        Instant earliestRegistration = registrationWindowStart(now);
+        long windowSeconds = Duration.between(earliestRegistration, now).getSeconds();
+        long ageSeconds = ThreadLocalRandom.current().nextLong(windowSeconds + 1);
         Instant registrationDate = now.minusSeconds(ageSeconds);
         int points = ThreadLocalRandom.current().nextInt(MAX_POINTS + 1);
         return new LoyaltyProfileResponse(emailAddress, points, registrationDate);
+    }
+
+    static Instant registrationWindowStart(Instant now) {
+        return now.atZone(ZoneOffset.UTC).minusYears(REGISTRATION_AGE_YEARS).toInstant();
     }
 }
