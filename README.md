@@ -22,7 +22,7 @@ Servlet services that set a nonblank `security.api-key` receive the shared API-k
 
 ## Priority sale service
 
-`priority-sale-service` consumes JSON `payload` fields from the shared `public-subscriptions` Redis stream, looks up loyalty profiles, and keeps its queue and idempotency markers in Redis. Winners are selected by points descending, registration date ascending, then subscription ID ascending. A Redis Lua script atomically claims the current Redis-server minute, removes the top entry, and appends a versioned event to `winner-notifications`. Malformed events and terminal downstream 4xx responses are dead-lettered immediately, except 408 and 429 responses, which are retried. Other transient processing failures remain pending and are retried after the configured idle period, up to `PRIORITY_SALE_MAX_PROCESSING_ATTEMPTS`; reaching that limit dead-letters the event before acknowledgement. Retries are bounded. DLQ writes are deduplicated by source stream ID so acknowledgement retries do not append duplicate entries. The DLQ stream is `<PRIORITY_SALE_REDIS_KEY_PREFIX>public-subscriptions:dead-letter` (default: `priority-sale:public-subscriptions:dead-letter`). Its source-ID deduplication set, `<PRIORITY_SALE_REDIS_KEY_PREFIX>dead-lettered-source-ids`, has no expiry; retain or clear it only in coordination with DLQ replay/retention. A rotating paged claim cursor prevents a large pending backlog from being stuck behind its oldest entries.
+`priority-sale-service` consumes JSON `payload` fields from the shared `public-subscriptions` Redis stream, looks up loyalty profiles, and keeps its queue and idempotency markers in Redis. Winners are selected by points descending, registration date ascending, then subscription ID ascending. A Redis Lua script atomically claims the current Redis-server minute, removes the top entry, and appends a versioned event to `winner-notifications`. Malformed events and terminal downstream 4xx responses are dead-lettered immediately, except 408 and 429 responses, which are retried. Other transient processing failures remain pending and are retried after the configured idle period, up to `PRIORITY_SALE_MAX_PROCESSING_ATTEMPTS`; reaching that limit dead-letters the event before acknowledgement. Retries are bounded. DLQ writes are deduplicated by source stream ID so acknowledgement retries do not append duplicate entries. The DLQ stream is `<PRIORITY_SALE_REDIS_KEY_PREFIX>public-subscriptions:dead-letter` (default: `priority-sale:public-subscriptions:dead-letter`). Its name remains `public-subscriptions:dead-letter` under its configured key prefix even if the input stream name is overridden. It retains the original subscription payload, including email addresses, so restrict Redis/DLQ access and manage its retention accordingly. Its source-ID deduplication set, `<PRIORITY_SALE_REDIS_KEY_PREFIX>dead-lettered-source-ids`, has no expiry; retain or clear it only in coordination with DLQ replay/retention. A rotating paged claim cursor prevents a large pending backlog from being stuck behind its oldest entries.
 
 Configure `REDIS_URL`, `LOYALTY_SERVICE_BASE_URL` (defaults to `http://localhost:8081`), and required `LOYALTY_SERVICE_API_KEY` before starting the service. `LOYALTY_CONNECT_TIMEOUT` and `LOYALTY_READ_TIMEOUT` default to two/five seconds. `PRIORITY_SALE_MAX_PROCESSING_ATTEMPTS` defaults to five; `PRIORITY_SALE_SCHEDULER_POOL_SIZE` defaults to two. The service exposes only the actuator health endpoint and has no public business API.
 
@@ -33,3 +33,30 @@ Configure `REDIS_URL`, `LOYALTY_SERVICE_BASE_URL` (defaults to `http://localhost
 Redis uses Spring Boot's `spring.data.redis.*` settings; `REDIS_HOST`, `REDIS_PORT`, and `REDIS_PASSWORD` override the defaults (`localhost`, `6379`, and no password). `EMAIL_CONSUMER_GROUP` defaults to `email-consumers`; `EMAIL_CONSUMER_MEMBER` defaults to `email-service`; `EMAIL_CONSUMER_MAX_DELIVERY_ATTEMPTS` defaults to `5`; and `EMAIL_CONSUMER_PENDING_IDLE` defaults to `PT1M` and must be strictly positive (zero and negative durations are rejected). Pending entries for this member are retried; entries abandoned by another member are claimed after the idle duration. Use a unique, stable member name per replica.
 
 Failed pending deliveries use exponential backoff from `EMAIL_CONSUMER_RETRY_INITIAL_BACKOFF` (`PT1S`) up to `EMAIL_CONSUMER_RETRY_MAX_BACKOFF` (`PT1M`). After the attempt limit, the original payload is retained in the internal `<winner-notifications-stream>-dead-letter` stream for replay. This payload includes `recipientEmail` (PII), so restrict access to Redis and the DLQ accordingly. Its `failureType` field contains only the exception's simple class name; exception messages and stack traces are not copied. The DLQ index prevents repeated entries if acknowledgement needs retry. Processed-event markers expire after `EMAIL_CONSUMER_PROCESSED_EVENT_TTL` (`P30D`); retry counters expire after `EMAIL_CONSUMER_RETRY_STATE_TTL` (`P30D`); processing reservations expire after `EMAIL_CONSUMER_PROCESSING_LEASE` (`PT1M`); and DLQ deduplication markers expire after `EMAIL_CONSUMER_DEAD_LETTER_INDEX_TTL` (`P365D`). That TTL applies only to the deduplication index/markers; the DLQ stream has no configured expiry or trimming and needs separate retention management.
+
+## Run the services with Docker Compose
+
+Docker Engine (Docker Desktop on Windows/macOS) and the Docker Compose plugin are required. No local Java or Maven installation is needed for the container build. Each application image uses the root Maven Wrapper and builds its module together with reactor dependencies on Java 25. The runtime images run as a non-root user.
+
+Create the ignored local environment file and start the stack:
+
+```shell
+cp .env.example .env
+docker compose up --build -d
+docker compose ps
+```
+
+In PowerShell, use `Copy-Item .env.example .env` for the first command. `.env.example` contains only a local-development API key; replace it with a private value for any shared environment and never commit `.env`. Compose publishes only `public-service` on `127.0.0.1:8080`. Loyalty, priority-sale, email, and Redis have no host-published ports and communicate on the private Compose network. `redis-data` is a named volume with Redis AOF enabled (`appendfsync everysec`).
+
+Compose waits for Redis's `redis-cli ping` healthcheck before starting the public and email services. `priority-sale-service` also waits for both Redis and the loyalty HTTP health endpoint; loyalty has no service dependency. Application healthchecks call each service's real `/actuator/health` endpoint, which returns an unsuccessful status when its Redis health indicator is down. The email consumer has an internal health-only HTTP listener for this check; it has no public business API. Check readiness and submit an example subscription:
+
+```shell
+curl -i http://localhost:8080/actuator/health
+curl -i -X POST http://localhost:8080/subscriptions `
+  -H "Content-Type: application/json" `
+  -d '{"email":"reader@example.com"}'
+```
+
+The PowerShell continuation character is shown above; in a POSIX shell, replace each backtick with `\`. A successful subscription responds with `202 Accepted`. View service output with `docker compose logs -f`; logs remain on stdout and are not written to project files.
+
+The priority-sale service atomically claims each Redis-server minute, so at most one winner is selected per minute across replicas sharing this Redis instance. Stop the stack gracefully with `docker compose down`; the Redis volume and stream/DLQ data are retained. `docker compose down -v` also deletes that data.

@@ -1,11 +1,16 @@
 spring:
-  main:
-    web-application-type: none
   data:
     redis:
       host: ${REDIS_HOST:localhost}
       port: ${REDIS_PORT:6379}
       password: ${REDIS_PASSWORD:}
+  lifecycle:
+    timeout-per-shutdown-phase: 20s
+
+subscription:
+  redis:
+    streams:
+      winner-notifications: ${WINNER_NOTIFICATIONS_STREAM:winner-notifications}
 
 email:
   consumer:
@@ -19,3 +24,17 @@ email:
     processing-lease: ${EMAIL_CONSUMER_PROCESSING_LEASE:PT1M}
     retry-state-ttl: ${EMAIL_CONSUMER_RETRY_STATE_TTL:P30D}
     dead-letter-index-ttl: ${EMAIL_CONSUMER_DEAD_LETTER_INDEX_TTL:P365D}
+
+server:
+  port: ${PORT:8080}
+  shutdown: graceful
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      probes:
+        enabled: true

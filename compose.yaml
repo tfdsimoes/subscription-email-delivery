@@ -1,0 +1,110 @@
+services:
+  redis:
+    image: redis:7.4.2-alpine
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
+    volumes:
+      - redis-data:/data
+    networks:
+      - private
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+  loyalty-service:
+    image: subscription-loyalty-service:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        MODULE: loyalty-service
+    environment:
+      PORT: "8080"
+      LOYALTY_SERVICE_API_KEY: ${SERVICE_API_KEY:?Copy .env.example to .env and set SERVICE_API_KEY}
+    networks:
+      - private
+    healthcheck:
+      test: ["CMD-SHELL", "curl --fail --silent --show-error --max-time 2 http://127.0.0.1:8080/actuator/health || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      start_period: 45s
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+  public-service:
+    image: subscription-public-service:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        MODULE: public-service
+    environment:
+      PORT: "8080"
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      PUBLIC_SUBSCRIPTIONS_STREAM: ${PUBLIC_SUBSCRIPTIONS_STREAM:-public-subscriptions}
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - private
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+  priority-sale-service:
+    image: subscription-priority-sale-service:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        MODULE: priority-sale-service
+    environment:
+      PORT: "8080"
+      REDIS_URL: redis://redis:6379
+      PUBLIC_SUBSCRIPTIONS_STREAM: ${PUBLIC_SUBSCRIPTIONS_STREAM:-public-subscriptions}
+      WINNER_NOTIFICATIONS_STREAM: ${WINNER_NOTIFICATIONS_STREAM:-winner-notifications}
+      LOYALTY_SERVICE_BASE_URL: http://loyalty-service:8080
+      LOYALTY_SERVICE_API_KEY: ${SERVICE_API_KEY:?Copy .env.example to .env and set SERVICE_API_KEY}
+    depends_on:
+      redis:
+        condition: service_healthy
+      loyalty-service:
+        condition: service_healthy
+    networks:
+      - private
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+  email-service:
+    image: subscription-email-service:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        MODULE: email-service
+    environment:
+      PORT: "8080"
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      WINNER_NOTIFICATIONS_STREAM: ${WINNER_NOTIFICATIONS_STREAM:-winner-notifications}
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - private
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+networks:
+  private:
+    driver: bridge
+
+volumes:
+  redis-data:

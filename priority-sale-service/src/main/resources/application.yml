@@ -1,5 +1,6 @@
 server:
   port: ${PORT:8080}
+  shutdown: graceful
 
 spring:
   application:
@@ -12,6 +13,16 @@ spring:
   data:
     redis:
       url: ${REDIS_URL:redis://localhost:6379}
+  lifecycle:
+    timeout-per-shutdown-phase: 20s
+  # Names are shared with the public producer and email consumer.
+  # The environment overrides preserve that contract across Compose services.
+
+subscription:
+  redis:
+    streams:
+      public-subscriptions: ${PUBLIC_SUBSCRIPTIONS_STREAM:public-subscriptions}
+      winner-notifications: ${WINNER_NOTIFICATIONS_STREAM:winner-notifications}
 
 loyalty:
   base-url: ${LOYALTY_SERVICE_BASE_URL:http://localhost:8081}
@@ -36,3 +47,5 @@ management:
   endpoint:
     health:
       show-details: never
+      probes:
+        enabled: true
