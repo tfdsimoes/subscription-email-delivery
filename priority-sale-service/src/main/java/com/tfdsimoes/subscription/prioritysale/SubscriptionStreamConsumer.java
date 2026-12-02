@@ -23,7 +23,6 @@ import org.springframework.data.redis.connection.stream.ReadOffset;
 import org.springframework.data.redis.connection.stream.RecordId;
 import org.springframework.data.redis.connection.stream.StreamOffset;
 import org.springframework.data.redis.connection.stream.StreamReadOptions;
-import org.springframework.data.redis.connection.stream.StreamRecords;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.StreamOperations;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -225,9 +224,7 @@ class SubscriptionStreamConsumer {
                 "error", errorMessage(failure),
                 "deliveryAttempt", Long.toString(deliveryAttempt),
                 "failedAt", clock.instant().toString());
-        streamOperations.add(StreamRecords.newRecord()
-                .in(queueRepository.deadLetterStream())
-                .ofMap(deadLetter));
+        queueRepository.addDeadLetter(record.getId().getValue(), deadLetter);
         acknowledge(record.getId());
         LOGGER.error("Moved failed subscription event {} to the dead-letter stream", record.getId(), failure);
     }

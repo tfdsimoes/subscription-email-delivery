@@ -26,6 +26,13 @@ class ProcessingFailurePolicyTest {
     }
 
     @Test
+    void immediatelyDeadLettersNotFoundResponses() {
+        var failure = new HttpClientErrorException(HttpStatus.NOT_FOUND);
+
+        assertThat(ProcessingFailurePolicy.shouldDeadLetter(failure, 1, 5)).isTrue();
+    }
+
+    @Test
     void retriesTimeoutAndRateLimitResponsesBeforeApplyingTheAttemptLimit() {
         var timeout = new HttpClientErrorException(HttpStatus.REQUEST_TIMEOUT);
         var rateLimited = new HttpClientErrorException(HttpStatus.TOO_MANY_REQUESTS);

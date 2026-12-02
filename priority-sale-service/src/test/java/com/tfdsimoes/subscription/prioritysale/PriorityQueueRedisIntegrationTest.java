@@ -1,6 +1,11 @@
 package com.tfdsimoes.subscription.prioritysale;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.spy;
 
 import com.tfdsimoes.subscription.common.events.PublicSubscriptionCreatedV1;
 import com.tfdsimoes.subscription.common.events.WinnerNotificationRequestedV1;
@@ -22,7 +27,10 @@ import org.junit.jupiter.api.Test;
 import org.springframework.data.domain.Range;
 import org.springframework.data.redis.connection.RedisStandaloneConfiguration;
 import org.springframework.data.redis.connection.stream.MapRecord;
+import org.springframework.data.redis.connection.stream.RecordId;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.StreamOperations;
+import org.springframework.data.redis.RedisSystemException;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.web.client.ResourceAccessException;
 import org.testcontainers.containers.GenericContainer;
@@ -204,12 +212,52 @@ class PriorityQueueRedisIntegrationTest {
         assertThat(redis.opsForStream().size(repository.deadLetterStream())).isEqualTo(1);
     }
 
+    @Test
+    void deadLetterReplayAfterAcknowledgementFailureDoesNotAppendDuplicates() throws InterruptedException {
+        RedisStreamProperties streams = new RedisStreamProperties();
+        PrioritySaleProperties properties = new PrioritySaleProperties();
+        properties.setRedisKeyPrefix("priority-sale-test:");
+        StreamOperations<String, String, String> streamOperations = spy(redis.opsForStream());
+        doThrow(new RedisSystemException("simulated acknowledgement failure", new IllegalStateException()))
+                .doCallRealMethod()
+                .when(streamOperations)
+                .acknowledge(anyString(), anyString(), any(RecordId[].class));
+        StringRedisTemplate redisSpy = spy(redis);
+        doReturn(streamOperations).when(redisSpy).opsForStream();
+
+        SubscriptionStreamConsumer consumer = consumer(redisSpy, streams, properties, email -> null);
+        consumer.createConsumerGroup();
+        redis.opsForStream().add(streams.getPublicSubscriptions(), Map.of("payload", "{invalid-json"));
+
+        consumer.poll();
+        assertThat(redis.opsForStream().size(repository.deadLetterStream())).isEqualTo(1);
+        assertThat(redis.opsForStream().pending(
+                        streams.getPublicSubscriptions(), properties.getConsumerGroup()).getTotalPendingMessages())
+                .isEqualTo(1);
+
+        Thread.sleep(10);
+        consumer.poll();
+
+        assertThat(redis.opsForStream().size(repository.deadLetterStream())).isEqualTo(1);
+        assertThat(redis.opsForStream().pending(
+                        streams.getPublicSubscriptions(), properties.getConsumerGroup()).getTotalPendingMessages())
+                .isZero();
+    }
+
     private SubscriptionStreamConsumer consumer(
             RedisStreamProperties streams,
             PrioritySaleProperties properties,
             LoyaltyProfileClient loyaltyClient) {
+        return consumer(redis, streams, properties, loyaltyClient);
+    }
+
+    private SubscriptionStreamConsumer consumer(
+            StringRedisTemplate redisTemplate,
+            RedisStreamProperties streams,
+            PrioritySaleProperties properties,
+            LoyaltyProfileClient loyaltyClient) {
         return new SubscriptionStreamConsumer(
-                redis,
+                redisTemplate,
                 streams,
                 properties,
                 eventSerializer,

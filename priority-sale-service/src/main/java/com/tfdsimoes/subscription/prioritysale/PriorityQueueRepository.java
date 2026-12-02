@@ -5,8 +5,10 @@ import java.math.BigInteger;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.UUID;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
@@ -26,6 +28,19 @@ class PriorityQueueRepository {
             redis.call('HSET', KEYS[2], ARGV[3], ARGV[4])
             redis.call('SADD', KEYS[3], ARGV[1])
             redis.call('SADD', KEYS[4], ARGV[2])
+            return 1
+            """;
+
+    private static final String DEAD_LETTER_SCRIPT_SOURCE = """
+            if redis.call('SISMEMBER', KEYS[2], ARGV[1]) == 1 then
+                return 0
+            end
+            local fields = {}
+            for index = 2, #ARGV do
+                fields[#fields + 1] = ARGV[index]
+            end
+            redis.call('XADD', KEYS[1], '*', unpack(fields))
+            redis.call('SADD', KEYS[2], ARGV[1])
             return 1
             """;
 
@@ -62,6 +77,8 @@ class PriorityQueueRepository {
 
     private static final DefaultRedisScript<Long> ENQUEUE_SCRIPT =
             new DefaultRedisScript<>(ENQUEUE_SCRIPT_SOURCE, Long.class);
+    private static final DefaultRedisScript<Long> DEAD_LETTER_SCRIPT =
+            new DefaultRedisScript<>(DEAD_LETTER_SCRIPT_SOURCE, Long.class);
     private static final DefaultRedisScript<Long> SELECT_WINNER_SCRIPT =
             new DefaultRedisScript<>(SELECT_WINNER_SCRIPT_SOURCE, Long.class);
 
@@ -157,7 +174,28 @@ class PriorityQueueRepository {
         return properties.getRedisKeyPrefix() + "public-subscriptions:dead-letter";
     }
 
+    boolean addDeadLetter(String sourceStreamId, Map<String, String> fields) {
+        List<String> arguments = new ArrayList<>(1 + fields.size() * 2);
+        arguments.add(sourceStreamId);
+        fields.forEach((key, value) -> {
+            arguments.add(key);
+            arguments.add(value);
+        });
+        Long result = redis.execute(
+                DEAD_LETTER_SCRIPT,
+                List.of(deadLetterStream(), deadLetterIdsKey()),
+                arguments.toArray());
+        if (result == null) {
+            throw new IllegalStateException("Redis did not return a dead-letter result");
+        }
+        return result == 1L;
+    }
+
     private String slotKey() {
         return properties.getRedisKeyPrefix() + "winner-slot";
+    }
+
+    private String deadLetterIdsKey() {
+        return properties.getRedisKeyPrefix() + "dead-lettered-source-ids";
     }
 }
