@@ -1,0 +1,2 @@
+security:
+  api-key: ${LOYALTY_SERVICE_API_KEY}
