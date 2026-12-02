@@ -7,6 +7,7 @@ import jakarta.annotation.PostConstruct;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -42,8 +43,10 @@ class SubscriptionStreamConsumer {
     private final RedisStreamEventSerializer eventSerializer;
     private final ObjectMapper objectMapper;
     private final SubscriptionEventProcessor eventProcessor;
+    private final PriorityQueueRepository queueRepository;
     private final Clock clock;
     private final String consumerName = "priority-sale-" + UUID.randomUUID();
+    private String pendingCursor;
 
     SubscriptionStreamConsumer(
             StringRedisTemplate redis,
@@ -52,6 +55,7 @@ class SubscriptionStreamConsumer {
             RedisStreamEventSerializer eventSerializer,
             ObjectMapper objectMapper,
             SubscriptionEventProcessor eventProcessor,
+            PriorityQueueRepository queueRepository,
             Clock clock) {
         this.streamOperations = redis.opsForStream();
         this.streams = streams;
@@ -59,6 +63,7 @@ class SubscriptionStreamConsumer {
         this.eventSerializer = eventSerializer;
         this.objectMapper = objectMapper;
         this.eventProcessor = eventProcessor;
+        this.queueRepository = queueRepository;
         this.clock = clock;
     }
 
@@ -91,39 +96,62 @@ class SubscriptionStreamConsumer {
     }
 
     private void processClaimedMessages() {
-        PendingMessages pending = streamOperations.pending(
-                streams.getPublicSubscriptions(),
-                properties.getConsumerGroup(),
-                Range.unbounded(),
-                BATCH_SIZE);
-        List<RecordId> eligibleIds = new ArrayList<>();
-        for (PendingMessage message : pending) {
-            if (message.getElapsedTimeSinceLastDelivery().compareTo(properties.getPendingIdleTime()) >= 0) {
-                eligibleIds.add(message.getId());
+        String cursor = pendingCursor;
+        for (int pageNumber = 0; pageNumber < properties.getMaxPendingPagesPerPoll(); pageNumber++) {
+            Range<String> range = cursor == null
+                    ? Range.unbounded()
+                    : Range.rightUnbounded(Range.Bound.exclusive(cursor));
+            PendingMessages pending = streamOperations.pending(
+                    streams.getPublicSubscriptions(),
+                    properties.getConsumerGroup(),
+                    range,
+                    properties.getPendingPageSize());
+            if (pending.isEmpty()) {
+                pendingCursor = null;
+                return;
+            }
+
+            List<RecordId> eligibleIds = new ArrayList<>();
+            Map<String, Long> deliveryAttempts = new HashMap<>();
+            for (PendingMessage message : pending) {
+                if (message.getElapsedTimeSinceLastDelivery().compareTo(properties.getPendingIdleTime()) >= 0) {
+                    eligibleIds.add(message.getId());
+                    deliveryAttempts.put(message.getIdAsString(), message.getTotalDeliveryCount() + 1);
+                }
+            }
+            if (!eligibleIds.isEmpty()) {
+                List<MapRecord<String, String, String>> claimed = streamOperations.claim(
+                        streams.getPublicSubscriptions(),
+                        properties.getConsumerGroup(),
+                        consumerName,
+                        properties.getPendingIdleTime(),
+                        eligibleIds.toArray(RecordId[]::new));
+                process(claimed, deliveryAttempts);
+            }
+
+            cursor = pending.get(pending.size() - 1).getIdAsString();
+            pendingCursor = cursor;
+            if (pending.size() < properties.getPendingPageSize()) {
+                pendingCursor = null;
+                return;
             }
         }
-        if (eligibleIds.isEmpty()) {
-            return;
-        }
-        List<MapRecord<String, String, String>> claimed = streamOperations.claim(
-                streams.getPublicSubscriptions(),
-                properties.getConsumerGroup(),
-                consumerName,
-                properties.getPendingIdleTime(),
-                eligibleIds.toArray(RecordId[]::new));
-        process(claimed);
     }
 
     private void process(List<MapRecord<String, String, String>> records) {
+        process(records, Map.of());
+    }
+
+    private void process(List<MapRecord<String, String, String>> records, Map<String, Long> deliveryAttempts) {
         if (records == null) {
             return;
         }
         for (MapRecord<String, String, String> record : records) {
-            process(record);
+            process(record, deliveryAttempts.getOrDefault(record.getId().getValue(), 1L));
         }
     }
 
-    private void process(MapRecord<String, String, String> record) {
+    private void process(MapRecord<String, String, String> record, long deliveryAttempt) {
         String payload = record.getValue().get("payload");
         PublicSubscriptionCreatedV1 event;
         try {
@@ -133,22 +161,56 @@ class SubscriptionStreamConsumer {
             event = eventSerializer.deserialize(payload.getBytes(StandardCharsets.UTF_8),
                     PublicSubscriptionCreatedV1.class);
         } catch (RuntimeException exception) {
-            moveToDeadLetter(record, payload, exception);
+            tryMoveToDeadLetter(record, payload, exception, deliveryAttempt);
             return;
         }
 
         try {
             eventProcessor.process(event);
+        } catch (RuntimeException exception) {
+            if (ProcessingFailurePolicy.shouldDeadLetter(
+                    exception, deliveryAttempt, properties.getMaxProcessingAttempts())) {
+                tryMoveToDeadLetter(record, payload, exception, deliveryAttempt);
+            } else {
+                LOGGER.warn(
+                        "Subscription event {} failed on attempt {}/{} and remains pending for retry",
+                        record.getId(),
+                        deliveryAttempt,
+                        properties.getMaxProcessingAttempts(),
+                        exception);
+            }
+            return;
+        }
+
+        try {
             acknowledge(record.getId());
         } catch (RuntimeException exception) {
-            LOGGER.warn("Subscription event {} failed and remains pending for retry", record.getId(), exception);
+            LOGGER.error("Unable to acknowledge processed subscription event {}; it remains pending",
+                    record.getId(),
+                    exception);
+        }
+    }
+
+    private void tryMoveToDeadLetter(
+            MapRecord<String, String, String> record,
+            String payload,
+            RuntimeException failure,
+            long deliveryAttempt) {
+        try {
+            moveToDeadLetter(record, payload, failure, deliveryAttempt);
+        } catch (RuntimeException deadLetterFailure) {
+            LOGGER.error(
+                    "Unable to dead-letter subscription event {}; it remains pending",
+                    record.getId(),
+                    deadLetterFailure);
         }
     }
 
     private void moveToDeadLetter(
             MapRecord<String, String, String> record,
             String payload,
-            RuntimeException failure) {
+            RuntimeException failure,
+            long deliveryAttempt) {
         String sourcePayload = payload;
         if (sourcePayload == null) {
             try {
@@ -160,13 +222,19 @@ class SubscriptionStreamConsumer {
         Map<String, String> deadLetter = Map.of(
                 "sourceStreamId", record.getId().getValue(),
                 "payload", sourcePayload,
-                "error", failure.getMessage() == null ? failure.getClass().getSimpleName() : failure.getMessage(),
+                "error", errorMessage(failure),
+                "deliveryAttempt", Long.toString(deliveryAttempt),
                 "failedAt", clock.instant().toString());
         streamOperations.add(StreamRecords.newRecord()
-                .in(properties.getRedisKeyPrefix() + "public-subscriptions:dead-letter")
+                .in(queueRepository.deadLetterStream())
                 .ofMap(deadLetter));
         acknowledge(record.getId());
-        LOGGER.error("Moved invalid subscription event {} to the dead-letter stream", record.getId(), failure);
+        LOGGER.error("Moved failed subscription event {} to the dead-letter stream", record.getId(), failure);
+    }
+
+    private static String errorMessage(RuntimeException failure) {
+        String message = failure.getMessage();
+        return message == null ? failure.getClass().getSimpleName() : message;
     }
 
     private void acknowledge(RecordId id) {

@@ -10,6 +10,9 @@ public class PrioritySaleProperties {
     private String redisKeyPrefix = "priority-sale:";
     private Duration pendingIdleTime = Duration.ofSeconds(5);
     private long pollDelayMs = 1_000;
+    private int maxProcessingAttempts = 5;
+    private int pendingPageSize = 50;
+    private int maxPendingPagesPerPoll = 5;
 
     public String getConsumerGroup() {
         return consumerGroup;
@@ -47,6 +50,39 @@ public class PrioritySaleProperties {
             throw new IllegalArgumentException("pollDelayMs must be positive");
         }
         this.pollDelayMs = pollDelayMs;
+    }
+
+    public int getMaxProcessingAttempts() {
+        return maxProcessingAttempts;
+    }
+
+    public void setMaxProcessingAttempts(int maxProcessingAttempts) {
+        if (maxProcessingAttempts < 1) {
+            throw new IllegalArgumentException("maxProcessingAttempts must be positive");
+        }
+        this.maxProcessingAttempts = maxProcessingAttempts;
+    }
+
+    public int getPendingPageSize() {
+        return pendingPageSize;
+    }
+
+    public void setPendingPageSize(int pendingPageSize) {
+        if (pendingPageSize < 1) {
+            throw new IllegalArgumentException("pendingPageSize must be positive");
+        }
+        this.pendingPageSize = pendingPageSize;
+    }
+
+    public int getMaxPendingPagesPerPoll() {
+        return maxPendingPagesPerPoll;
+    }
+
+    public void setMaxPendingPagesPerPoll(int maxPendingPagesPerPoll) {
+        if (maxPendingPagesPerPoll < 1) {
+            throw new IllegalArgumentException("maxPendingPagesPerPoll must be positive");
+        }
+        this.maxPendingPagesPerPoll = maxPendingPagesPerPoll;
     }
 
     private static String requireText(String value, String name) {

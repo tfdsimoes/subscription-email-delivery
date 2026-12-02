@@ -153,6 +153,41 @@ class PriorityQueueRedisIntegrationTest {
     }
 
     @Test
+    void exhaustsBoundedRetriesToDeadLetterAndAcknowledge() throws InterruptedException {
+        RedisStreamProperties streams = new RedisStreamProperties();
+        PrioritySaleProperties properties = new PrioritySaleProperties();
+        properties.setRedisKeyPrefix("priority-sale-test:");
+        properties.setPendingIdleTime(Duration.ofMillis(1));
+        properties.setMaxProcessingAttempts(2);
+        SubscriptionStreamConsumer consumer = consumer(streams, properties, email -> {
+            throw new ResourceAccessException("unavailable");
+        });
+        consumer.createConsumerGroup();
+        PublicSubscriptionCreatedV1 event = new PublicSubscriptionCreatedV1(
+                UUID.fromString("123e4567-e89b-12d3-a456-426614174002"),
+                Instant.parse("2024-01-02T00:00:00Z"),
+                "subscription-exhausted",
+                "exhausted@example.com");
+        redis.opsForStream().add(
+                streams.getPublicSubscriptions(),
+                Map.of("payload", new String(eventSerializer.serialize(event), StandardCharsets.UTF_8)));
+
+        consumer.poll();
+        assertThat(redis.opsForStream().pending(
+                        streams.getPublicSubscriptions(), properties.getConsumerGroup()).getTotalPendingMessages())
+                .isEqualTo(1);
+
+        Thread.sleep(10);
+        consumer.poll();
+
+        assertThat(redis.opsForStream().pending(
+                        streams.getPublicSubscriptions(), properties.getConsumerGroup()).getTotalPendingMessages())
+                .isZero();
+        assertThat(redis.opsForStream().size(repository.deadLetterStream())).isEqualTo(1);
+        assertThat(redis.opsForZSet().size(repository.queueKey())).isZero();
+    }
+
+    @Test
     void malformedStreamEventIsWrittenToDeadLetterBeforeAcknowledgement() {
         RedisStreamProperties streams = new RedisStreamProperties();
         PrioritySaleProperties properties = new PrioritySaleProperties();
@@ -180,6 +215,7 @@ class PriorityQueueRedisIntegrationTest {
                 eventSerializer,
                 JsonMapper.builder().build(),
                 new SubscriptionEventProcessor(loyaltyClient, repository),
+                repository,
                 Clock.fixed(Instant.parse("2026-12-02T19:00:10Z"), ZoneOffset.UTC));
     }
 
